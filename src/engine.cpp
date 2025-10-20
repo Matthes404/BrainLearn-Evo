@@ -193,64 +193,6 @@ Engine::Engine(std::optional<std::string> path) :
 
     options.add("MCTS Multi MinVisits", Option(5, 0, 1000));
 
-    // LiveBook options
-#ifdef USE_LIVEBOOK
-    options.add("LiveBook Proxy Url", Option("", [](const Option& o) -> std::optional<std::string> {
-                    Search::set_proxy_url(o);
-                    return std::optional<std::string>{};
-                }));
-
-    options.add("LiveBook Lichess Games", Option(false, [](const Option& o) {
-                    Search::set_use_lichess_games(o);
-                    return std::nullopt;
-                }));
-
-    options.add("LiveBook Lichess Masters", Option(false, [](const Option& o) {
-                    Search::set_use_lichess_masters(o);
-                    return std::nullopt;
-                }));
-
-    options.add("LiveBook Lichess Player",
-                Option("", [](const Option& o) -> std::optional<std::string> {
-                    Search::set_lichess_player(o);
-                    return std::optional<std::string>{};
-                }));
-
-    options.add("LiveBook Lichess Player Color",
-                Option("White var Both var White var Black", "White",
-                       [](const Option& o) -> std::optional<std::string> {
-                           std::string str = o;
-                           std::transform(str.begin(), str.end(), str.begin(),
-                                          [](const unsigned char c) { return std::tolower(c); });
-                           Search::set_lichess_player_color(str);
-                           return std::optional<std::string>{};
-                       }));
-
-    options.add("LiveBook ChessDB", Option(false, [](const Option& o) {
-                    Search::set_use_chess_db(o);
-                    return std::nullopt;
-                }));
-
-    options.add("LiveBook Depth", Option(255, 1, 255, [](const Option& o) {
-                    Search::set_livebook_depth(o);
-                    return std::nullopt;
-                }));
-
-    options.add("ChessDB Tablebase", Option(false, [](const Option& o) {
-                    Search::set_use_chess_db_tablebase(o);
-                    return std::nullopt;
-                }));
-
-    options.add("Lichess Tablebase", Option(false, [](const Option& o) {
-                    Search::set_use_lichess_tablebase(o);
-                    return std::nullopt;
-                }));
-
-    options.add("ChessDB Contribute", Option(false, [](const Option& o) {
-                    Search::set_chess_db_contribute(o);
-                    return std::nullopt;
-                }));
-#endif
 
     options.add("Variety", Option("Off var Off var Standard var Psychological", "Off",
                                   [](const Option& o) -> std::optional<std::string> {
@@ -259,6 +201,7 @@ Engine::Engine(std::optional<std::string> path) :
                                   }));
 
     options.add("Concurrent Experience", Option(false));
+    options.add("Experience Exploration", Option(25, 0, 100));
 
     load_networks();
     resize_threads();
@@ -325,14 +268,17 @@ void Engine::set_position(const std::string& fen, const std::vector<std::string>
         //learning begin
         if (LD.is_enabled() && LD.learning_mode() != LearningMode::Self && !LD.is_paused())
         {
-            PersistedLearningMove persistedLearningMove;
-
-            persistedLearningMove.key                      = pos.key();
-            persistedLearningMove.learningMove.depth       = 0;
-            persistedLearningMove.learningMove.move        = m;
-            persistedLearningMove.learningMove.score       = VALUE_NONE;
-            persistedLearningMove.learningMove.performance = WDLModel::get_win_probability(0, pos);
-            LD.add_new_learning(persistedLearningMove.key, persistedLearningMove.learningMove);
+            ExperienceSample sample{};
+            sample.move           = m;
+            sample.score          = VALUE_ZERO;
+            sample.previousScore  = VALUE_ZERO;
+            sample.depth          = 0;
+            sample.selDepth       = 0;
+            sample.winProbability = WDLModel::get_win_probability(0, pos);
+            sample.stability      = 50;
+            sample.flags          = ExperienceFlagNone;
+            sample.nodes          = 0;
+            LD.add_new_learning(pos.key(), sample);
         }
         //learning end
         states->emplace_back();

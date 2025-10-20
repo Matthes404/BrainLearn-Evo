@@ -386,36 +386,9 @@ struct ConthistBonus {
     int index;
     int weight;
 };
-//livebook begin
-#ifdef USE_LIVEBOOK
-void set_livebook_depth(int book_depth);
-void set_proxy_url(const std::string& proxy_url);
-void set_use_lichess_games(bool lichess_games);
-void set_use_lichess_masters(bool lichess_masters);
-void set_lichess_player(const std::string& lichess_player);
-void set_lichess_player_color(const std::string& lichess_player_color);
-void set_use_chess_db(bool chess_db);
-
-void set_use_chess_db_tablebase(bool chess_db);
-void set_use_lichess_tablebase(bool lichess_tablebase);
-
-void update_livebooks();
-void update_online_tablebases();
-
-void set_chess_db_contribute(bool chess_db_contribute);
-void set_proxy_diversity(bool proxy_diversity);
-
-
-#endif
-//livebook end
 
 void set_variety(const std::string& varietyOption);  //variety
 }  // namespace Search
-//from Livebook begin
-#ifdef USE_LIVEBOOK
-size_t cURL_WriteFunc(void* contents, size_t size, size_t nmemb, std::string* s);
-#endif
-//from Livebook end
 Value static_value(const Eval::NNUE::Networks& networks,
                    Position&                   pos,
                    Search::Stack*              ss,

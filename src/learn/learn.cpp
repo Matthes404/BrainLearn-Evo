@@ -1,11 +1,19 @@
-#include <iostream>
-#include <fstream>
-#include <sstream>
-#include "../misc.h"
 #include "learn.h"
+
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <ctime>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <limits>
+#include <sstream>
+#include <vector>
+
+#include "../misc.h"
 #include "../uci.h"
+#include "../wdl/win_probability.h"
 
 using namespace std;
 using namespace Brainlearn;
@@ -13,6 +21,40 @@ using namespace Brainlearn;
 LearningData LD;
 
 namespace {
+
+constexpr uint32_t ExperienceMagic      = 0x32454C42u;  // 'BLE2'
+constexpr uint16_t ExperienceVersion    = 2u;
+constexpr double   ConfidenceScale      = 65535.0;
+constexpr double   DepthNormalizer      = 16.0;
+constexpr double   SampleNormalizer     = std::log1p(64.0);
+constexpr double   NoveltyAgeNormalizer = 60.0 * 60.0 * 12.0;  // 12 hours
+constexpr uint16_t MinConfidenceNew     = 9000;
+constexpr uint16_t MinConfidenceExisting = 6000;
+constexpr Brainlearn::Depth MinDepthNewEntry      = 6;
+constexpr Brainlearn::Depth MinDepthExistingEntry = 4;
+constexpr std::uint16_t     MinStabilityNewEntry  = 35;
+constexpr std::uint16_t     MinStabilityExisting  = 25;
+constexpr Brainlearn::Depth SelDepthSlack         = 4;
+constexpr Brainlearn::Depth DepthRegressionAllowance = 2;
+constexpr Brainlearn::Value MaxNonMateScoreMagnitude = 1500;
+constexpr Brainlearn::Value MaxScoreJumpForUpdate     = 600;
+constexpr std::uint16_t     SmallSampleSmoothingThreshold = 4;
+constexpr bool              EnableLearningSkipLogging      = false;
+
+struct LegacyLearningMove {
+    Brainlearn::Depth depth;
+    Brainlearn::Value score;
+    Brainlearn::Move  move;
+    int               performance;
+};
+
+struct LegacyPersistedLearningMove {
+    Brainlearn::Key   key;
+    LegacyLearningMove learningMove;
+};
+
+static_assert(sizeof(LegacyPersistedLearningMove) == 24, "Legacy entry size mismatch");
+
 LearningMode identify_learning_mode(const string& lm) {
     if (lm == "Off")
         return LearningMode::Off;
@@ -22,175 +64,257 @@ LearningMode identify_learning_mode(const string& lm) {
 
     return LearningMode::Self;
 }
+
+double clamp01(double value) {
+    return std::max(0.0, std::min(1.0, value));
 }
 
-bool LearningData::load(const string& filename) {
-    ifstream in(filename, ios::in | ios::binary);
+std::uint16_t clamp_fraction_to_u16(double value) {
+    return static_cast<std::uint16_t>(std::lround(clamp01(value) * ConfidenceScale));
+}
 
-    //Quick exit if file is not present
-    if (!in.is_open())
-        return false;
+std::uint32_t current_wallclock_seconds() {
+    return static_cast<std::uint32_t>(std::time(nullptr));
+}
 
-    //Get experience file size
-    in.seekg(0, ios::end);
-    const size_t fileSize = in.tellg();
+bool is_forced_mate(Value v) {
+    return is_decisive(v);
+}
 
-    //File size should be a multiple of 'PersistedLearningMove'
-    if (fileSize % sizeof(PersistedLearningMove))
+ExperienceFlags tier_flag_from_probability(std::uint16_t winProbability) {
+    if (winProbability >= 75)
+        return ExperienceFlagWinningTier;
+    if (winProbability <= 25)
+        return ExperienceFlagLosingTier;
+    return ExperienceFlagNone;
+}
+
+void log_learning_skip(const char* reason, const ExperienceSample& sample,
+                       const ExperienceEntry* existing) {
+    if constexpr (EnableLearningSkipLogging)
     {
-        cerr << "info string The file <" << filename << "> with size <" << fileSize
-             << "> is not a valid experience file" << endl;
+        cerr << "info string learning skip reason=" << reason << " depth=" << int(sample.depth)
+             << " selDepth=" << int(sample.selDepth) << " score=" << sample.score
+             << " stability=" << int(sample.stability) << " nodes=" << sample.nodes
+             << " existingSamples=" << (existing ? existing->sampleCount : 0) << endl;
+    }
+}
+
+
+std::uint16_t compute_confidence(const ExperienceEntry& entry) {
+    if (entry.flags & ExperienceFlagMate)
+        return std::numeric_limits<std::uint16_t>::max();
+
+    const double winFactor       = clamp01(entry.winProbability / 100.0);
+    const double depthFactor     = clamp01(static_cast<double>(entry.sustainedDepth) / DepthNormalizer);
+    const double stabilityFactor = clamp01(entry.stability / 100.0);
+    const double sampleFactor    = entry.sampleCount > 0
+                                    ? clamp01(std::log1p(entry.sampleCount) / SampleNormalizer)
+                                    : 0.0;
+
+    const double confidence = 0.4 * winFactor + 0.3 * depthFactor + 0.2 * stabilityFactor
+                            + 0.1 * sampleFactor;
+    return clamp_fraction_to_u16(confidence);
+}
+
+std::uint16_t compute_novelty(const ExperienceEntry& entry, std::uint32_t timestamp) {
+    const double scarcity = entry.sampleCount > 0
+                              ? clamp01(1.0 - (std::log1p(entry.sampleCount) / SampleNormalizer))
+                              : 1.0;
+    const std::uint32_t ageSeconds = timestamp > entry.lastUpdated ? timestamp - entry.lastUpdated : 0U;
+    const double ageFactor         = clamp01(ageSeconds / NoveltyAgeNormalizer);
+
+    const double novelty = 0.6 * scarcity + 0.4 * ageFactor;
+    return clamp_fraction_to_u16(novelty);
+}
+
+ExperienceEntry make_entry_from_sample(const ExperienceSample& sample, std::uint32_t timestamp) {
+    ExperienceEntry entry{};
+    entry.move           = sample.move;
+    entry.score          = sample.score;
+    entry.lastScore      = sample.score;
+    entry.depth          = sample.depth;
+    entry.selDepth       = sample.selDepth;
+    entry.sustainedDepth = sample.depth;
+    entry.winProbability = sample.winProbability;
+    entry.sampleCount    = 1;
+    entry.stability      = sample.stability;
+    entry.flags          = sample.flags;
+    entry.trend          = 0;
+    entry.totalNodes     = std::min<std::uint32_t>(sample.nodes, std::numeric_limits<std::uint32_t>::max());
+    entry.lastUpdated    = timestamp;
+    entry.scoreSum       = sample.score;
+    entry.scoreSqSum     = static_cast<int64_t>(sample.score) * static_cast<int64_t>(sample.score);
+
+    const bool mateScore = is_forced_mate(entry.score);
+    entry.winProbability = LearningData::normalize_probability(entry.winProbability, entry.stability,
+                                                               entry.score, mateScore);
+    if (!mateScore && entry.sampleCount < SmallSampleSmoothingThreshold)
+    {
+        const double smoothingWeight =
+          static_cast<double>(entry.sampleCount) / SmallSampleSmoothingThreshold;
+        const double smoothed = 50.0
+                               + (static_cast<double>(entry.winProbability) - 50.0) * smoothingWeight;
+        entry.winProbability =
+          static_cast<std::uint16_t>(std::lround(std::clamp(smoothed, 10.0, 90.0)));
+    }
+    entry.confidence = compute_confidence(entry);
+    entry.novelty    = compute_novelty(entry, timestamp);
+    return entry;
+}
+
+void integrate_sample(ExperienceEntry& entry, const ExperienceSample& sample, std::uint32_t timestamp) {
+    const std::uint16_t previousCount = std::max<std::uint16_t>(1U, entry.sampleCount);
+    const std::uint16_t newCount =
+      static_cast<std::uint16_t>(std::min<std::uint32_t>(previousCount + 1U,
+                                                         std::numeric_limits<std::uint16_t>::max()));
+
+    entry.sampleCount = newCount;
+    entry.scoreSum += sample.score;
+    entry.scoreSqSum += static_cast<int64_t>(sample.score) * static_cast<int64_t>(sample.score);
+
+    const auto meanScore = static_cast<double>(entry.scoreSum) / static_cast<double>(entry.sampleCount);
+    const auto clampedMean = std::clamp(static_cast<int64_t>(std::llround(meanScore)),
+                                        static_cast<int64_t>(-VALUE_INFINITE),
+                                        static_cast<int64_t>(VALUE_INFINITE));
+    entry.score     = static_cast<Value>(clampedMean);
+    entry.lastScore = sample.score;
+    entry.trend     = static_cast<std::int16_t>(std::clamp<int>(sample.score - entry.score, -1024, 1023));
+
+    entry.depth          = std::max(entry.depth, sample.depth);
+    entry.selDepth       = std::max(entry.selDepth, sample.selDepth);
+    entry.sustainedDepth = entry.sustainedDepth == 0 ? sample.depth
+                                                     : std::min(entry.sustainedDepth, sample.depth);
+
+    const double winAccumulator =
+      static_cast<double>(entry.winProbability) * (previousCount - 1) + sample.winProbability;
+    entry.winProbability =
+      static_cast<std::uint16_t>(std::lround(clamp01(winAccumulator / newCount) * 100.0));
+
+    const double stabilityAccumulator =
+      static_cast<double>(entry.stability) * (previousCount - 1) + sample.stability;
+    entry.stability =
+      static_cast<std::uint16_t>(std::lround(clamp01(stabilityAccumulator / newCount) * 100.0));
+
+    entry.totalNodes = std::min<std::uint32_t>(
+      static_cast<std::uint64_t>(entry.totalNodes) + sample.nodes, std::numeric_limits<std::uint32_t>::max());
+
+    entry.flags |= sample.flags;
+    entry.lastUpdated = timestamp;
+
+    const bool entryMate = is_forced_mate(entry.score);
+    entry.winProbability =
+      LearningData::normalize_probability(entry.winProbability, entry.stability, entry.score, entryMate);
+
+    if (!entryMate && entry.sampleCount < SmallSampleSmoothingThreshold)
+    {
+        const double smoothingWeight =
+          static_cast<double>(entry.sampleCount) / SmallSampleSmoothingThreshold;
+        const double smoothed = 50.0
+                               + (static_cast<double>(entry.winProbability) - 50.0) * smoothingWeight;
+        entry.winProbability =
+          static_cast<std::uint16_t>(std::lround(std::clamp(smoothed, 10.0, 90.0)));
+    }
+
+    entry.confidence = compute_confidence(entry);
+    entry.novelty    = compute_novelty(entry, timestamp);
+}
+
+ExperienceEntry preview_update(const ExperienceEntry& entry, const ExperienceSample& sample,
+                                std::uint32_t timestamp) {
+    ExperienceEntry copy = entry;
+    integrate_sample(copy, sample, timestamp);
+    return copy;
+}
+
+bool passes_quality_gates(const ExperienceSample& sample, const ExperienceEntry* existing) {
+    if (sample.move == Move::none())
+    {
+        log_learning_skip("no-move", sample, existing);
         return false;
     }
 
-    //Allocate buffer to read the entire file
-    void* fileData = malloc(fileSize);
-    if (!fileData)
+    if (sample.score == VALUE_NONE)
     {
-        cerr << "info string Failed to allocate <" << fileSize
-             << "> bytes to read experience file <" << filename << ">" << endl;
+        log_learning_skip("missing-score", sample, existing);
         return false;
     }
 
-    //Read the entire file
-    in.seekg(0, ios::beg);  //Move read pointer to the beginning of the file
-    in.read(static_cast<char*>(fileData), static_cast<std::streamsize>(fileSize));
-    if (!in)
-    {
-        free(fileData);
+    const bool isMateScore      = is_forced_mate(sample.score);
+    const bool isInitialSeed    = sample.depth == 0 && sample.score == VALUE_ZERO;
+    const bool shallowSelDepth  = sample.depth > 0 &&
+                                 sample.selDepth + SelDepthSlack < sample.depth;
 
-        cerr << "info string Failed to read <" << fileSize << "> bytes from experience file <"
-             << filename << ">" << endl;
+    if (shallowSelDepth)
+    {
+        log_learning_skip("selDepth-too-low", sample, existing);
         return false;
     }
 
-    //Close the input data file
-    in.close();
-
-    //Save pointer to fileData to be freed later
-    mainDataBuffers.push_back(fileData);
-
-    //Loop the moves from this file
-    const bool qLearning             = learningMode == LearningMode::Self;
-    auto*      persistedLearningMove = static_cast<PersistedLearningMove*>(fileData);
-    do
+    if (!isMateScore && std::abs(sample.score) > MaxNonMateScoreMagnitude)
     {
-        insert_or_update(persistedLearningMove, qLearning);
-        ++persistedLearningMove;
-    } while (reinterpret_cast<size_t>(persistedLearningMove)
-             < reinterpret_cast<size_t>(fileData) + fileSize);
+        log_learning_skip("score-outlier", sample, existing);
+        return false;
+    }
+
+    if (sample.flags & ExperienceFlagMate)
+        return true;
+
+    if (isInitialSeed)
+        return true;
+
+    if (sample.stability < MinStabilityExisting)
+    {
+        log_learning_skip("instability", sample, existing);
+        return false;
+    }
+
+    if (!existing)
+    {
+        if (sample.depth < MinDepthNewEntry)
+        {
+            log_learning_skip("depth-too-shallow", sample, existing);
+            return false;
+        }
+        if (sample.stability < MinStabilityNewEntry)
+        {
+            log_learning_skip("new-entry-unstable", sample, existing);
+            return false;
+        }
+        if (sample.winProbability < 35 && sample.depth < MinDepthNewEntry + 4)
+        {
+            log_learning_skip("low-probability", sample, existing);
+            return false;
+        }
+        return true;
+    }
+
+    if (sample.depth + DepthRegressionAllowance < existing->depth)
+    {
+        log_learning_skip("depth-regression", sample, existing);
+        return false;
+    }
+
+    if (sample.depth < MinDepthExistingEntry && sample.stability < MinStabilityExisting)
+    {
+        log_learning_skip("existing-depth-unstable", sample, existing);
+        return false;
+    }
+
+    if (!isMateScore && existing && existing->score != VALUE_NONE)
+    {
+        const auto scoreJump = std::abs(sample.score - existing->score);
+        if (scoreJump > MaxScoreJumpForUpdate && sample.stability < 70)
+        {
+            log_learning_skip("score-jump", sample, existing);
+            return false;
+        }
+    }
 
     return true;
 }
 
-inline bool should_update(const LearningMove existing_move, const LearningMove learning_move) {
-    if (learning_move.depth > existing_move.depth)
-    {
-        return true;
-    }
-
-    if (learning_move.depth < existing_move.depth)
-    {
-        return false;
-    }
-
-    if (learning_move.score != existing_move.score)
-    {
-        return true;
-    }
-
-    return learning_move.performance != existing_move.performance;
-}
-
-void LearningData::insert_or_update(PersistedLearningMove* plm, bool qLearning) {
-    // We search in the range of all the hash table entries with plm key
-    const auto [first, second] = HT.equal_range(plm->key);
-
-    //If the plm key belongs to a position that did not exist before in the 'LHT'
-    //then, we insert this new key and LearningMove and return
-    if (first == second)
-    {
-        //Insert new key and learningMove
-        HT.insert({plm->key, &plm->learningMove});
-
-        //Flag for persisting
-        needPersisting = true;
-
-        //Nothing else to do
-        return;
-    }
-
-    //The plm key belongs to a position already existing in the LHT
-    //Check if this move already exists for this position
-    const auto itr = find_if(
-      first, second, [&plm](const auto& p) { return p.second->move == plm->learningMove.move; });
-
-    //If the move does not exist then insert it
-    LearningMove* bestNewMoveCandidate = nullptr;
-    if (itr == second)
-    {
-        HT.insert({plm->key, &plm->learningMove});
-        bestNewMoveCandidate = &plm->learningMove;
-
-        //Flag for persisting
-        needPersisting = true;
-    }
-    else  //If the move exists, check if it better than the move we already have
-    {
-        LearningMove* existingMove = itr->second;
-        if (should_update(*existingMove, plm->learningMove))
-        {
-            //Replace the existing move
-            *existingMove = plm->learningMove;
-
-            //Since an existing move was replaced, check the best move again
-            bestNewMoveCandidate = existingMove;
-
-            //Flag for persisting
-            needPersisting = true;
-        }
-    }
-
-    //Do we have a candidate for new best move?
-    if (bestNewMoveCandidate != nullptr)
-    {
-        bool          newBestMove     = false;
-        LearningMove* currentBestMove = first->second;
-        if (bestNewMoveCandidate != currentBestMove)
-        {
-            if (qLearning)
-            {
-                if (bestNewMoveCandidate->score > currentBestMove->score)
-                {
-                    newBestMove = true;
-                }
-            }
-            else
-            {
-                if ((currentBestMove->depth < bestNewMoveCandidate->depth)
-                    || (currentBestMove->depth == bestNewMoveCandidate->depth
-                        && currentBestMove->score <= bestNewMoveCandidate->score))
-                {
-                    newBestMove = true;
-                }
-            }
-        }
-
-        if (newBestMove)
-        {
-            //Boring and slow, but I can't think of an alternative at the moment
-            //This is not thread safe, but it is fine since this code will never be called from multiple threads
-            static LearningMove lm;
-
-            lm                    = *bestNewMoveCandidate;
-            *bestNewMoveCandidate = *currentBestMove;
-            *currentBestMove      = lm;
-
-            //Flag for persisting
-            needPersisting = true;
-        }
-    }
-}
+}  // namespace
 
 LearningData::LearningData() :
     isPaused(false),
@@ -200,28 +324,194 @@ LearningData::LearningData() :
 
 LearningData::~LearningData() { clear(); }
 
+std::uint16_t LearningData::normalize_probability(std::uint16_t rawProbability,
+                                                  std::uint16_t stability,
+                                                  Value         evaluation,
+                                                  bool          isMateScore) {
+    if (isMateScore)
+        return 100;
+
+    if (evaluation == VALUE_NONE)
+        evaluation = VALUE_ZERO;
+
+    const double stabilityFactor = clamp01(static_cast<double>(stability) / 100.0);
+    const double centered        = static_cast<double>(rawProbability) - 50.0;
+    const double evalMagnitude   = std::min(400.0, std::abs(static_cast<double>(evaluation)));
+    const double swingLimit      = std::min(40.0, evalMagnitude / 5.0);
+    double       adjusted        = centered * stabilityFactor;
+    adjusted                     = std::clamp(adjusted, -swingLimit, swingLimit);
+    const double bounded         = std::clamp(50.0 + adjusted, 10.0, 90.0);
+
+    return static_cast<std::uint16_t>(std::lround(bounded));
+}
+
 void LearningData::clear() {
-    //Clear hash table
-    HT.clear();
+    table.clear();
+    records.clear();
+    needPersisting = false;
+}
 
-    //Release internal data buffers
-    for (void* p : mainDataBuffers)
-        free(p);
+bool LearningData::load(const string& filename) {
+    ifstream in(filename, ios::in | ios::binary);
 
-    //Clear internal data buffers
-    mainDataBuffers.clear();
+    if (!in.is_open())
+        return false;
 
-    //Release internal new moves data buffers
-    for (void* p : newMovesDataBuffers)
-        free(p);
+    ExperienceFileHeader header{};
+    in.read(reinterpret_cast<char*>(&header), sizeof(header));
 
-    //Clear internal new moves data buffers
-    newMovesDataBuffers.clear();
+    const bool hasHeader = in && header.magic == ExperienceMagic && header.version == ExperienceVersion
+                         && header.entrySize == sizeof(PersistedExperienceEntry);
+
+    if (!hasHeader)
+        in.clear(), in.seekg(0, ios::beg);
+
+    const auto nowStamp = current_wallclock_seconds();
+
+    if (hasHeader)
+    {
+        while (true)
+        {
+            PersistedExperienceEntry persisted{};
+            in.read(reinterpret_cast<char*>(&persisted), sizeof(persisted));
+            if (!in)
+                break;
+
+            if (persisted.entry.move == Move::none())
+                continue;
+
+            if (persisted.entry.sampleCount == 0)
+                persisted.entry.sampleCount = 1;
+
+            const bool mateScore = is_forced_mate(persisted.entry.score);
+            persisted.entry.winProbability = normalize_probability(persisted.entry.winProbability,
+                                                                   persisted.entry.stability,
+                                                                   persisted.entry.score, mateScore);
+            if (!mateScore && persisted.entry.sampleCount < SmallSampleSmoothingThreshold)
+            {
+                const double smoothingWeight =
+                  static_cast<double>(persisted.entry.sampleCount) / SmallSampleSmoothingThreshold;
+                const double smoothed = 50.0
+                                       + (static_cast<double>(persisted.entry.winProbability) - 50.0)
+                                           * smoothingWeight;
+                persisted.entry.winProbability =
+                  static_cast<std::uint16_t>(std::lround(std::clamp(smoothed, 10.0, 90.0)));
+            }
+
+            persisted.entry.confidence = compute_confidence(persisted.entry);
+            persisted.entry.novelty    = compute_novelty(persisted.entry, nowStamp);
+
+            records.push_back(persisted);
+            table.emplace(records.back().key, &records.back().entry);
+        }
+
+        return true;
+    }
+
+    vector<char> buffer((istreambuf_iterator<char>(in)), istreambuf_iterator<char>());
+    if (buffer.empty())
+        return true;
+
+    if (buffer.size() % sizeof(LegacyPersistedLearningMove) != 0)
+    {
+        cerr << "info string The file <" << filename << "> contains an invalid legacy experience format" << endl;
+        return false;
+    }
+
+    const auto* legacy = reinterpret_cast<const LegacyPersistedLearningMove*>(buffer.data());
+    const size_t count = buffer.size() / sizeof(LegacyPersistedLearningMove);
+
+    for (size_t i = 0; i < count; ++i)
+    {
+        ExperienceSample sample{};
+        sample.move           = legacy[i].learningMove.move;
+        sample.score          = legacy[i].learningMove.score;
+        sample.previousScore  = legacy[i].learningMove.score;
+        sample.depth          = legacy[i].learningMove.depth;
+        sample.selDepth       = legacy[i].learningMove.depth;
+        sample.winProbability = static_cast<std::uint16_t>(std::clamp(legacy[i].learningMove.performance, 0, 100));
+        sample.stability      = 90;
+        sample.flags          = tier_flag_from_probability(sample.winProbability);
+        if (is_forced_mate(sample.score))
+            sample.flags |= ExperienceFlagMate;
+
+        upsert_entry(legacy[i].key, sample, learningMode == LearningMode::Self);
+    }
+
+    return true;
+}
+
+void LearningData::upsert_entry(Key key, const ExperienceSample& sample, bool) {
+    auto [first, second] = table.equal_range(key);
+    auto                  iter = std::find_if(first, second, [&sample](const auto& kvp) {
+        return kvp.second->move == sample.move;
+    });
+
+    const auto timestamp = current_wallclock_seconds();
+
+    if (iter == second)
+    {
+        records.emplace_back();
+        auto& rec = records.back();
+        rec.key   = key;
+        rec.entry = make_entry_from_sample(sample, timestamp);
+        table.emplace(key, &rec.entry);
+    }
+    else
+    {
+        integrate_sample(*iter->second, sample, timestamp);
+    }
+
+    needPersisting = true;
+}
+
+void LearningData::add_new_learning(Key key, const ExperienceSample& sample) {
+    auto [first, second] = table.equal_range(key);
+    ExperienceEntry* existing = nullptr;
+    for (auto it = first; it != second; ++it)
+    {
+        if (it->second->move == sample.move)
+        {
+            existing = it->second;
+            break;
+        }
+    }
+
+    if (!passes_quality_gates(sample, existing))
+        return;
+
+    const auto timestamp = current_wallclock_seconds();
+
+    if (!existing)
+    {
+        ExperienceEntry preview = make_entry_from_sample(sample, timestamp);
+        if (!(sample.flags & ExperienceFlagMate) && preview.confidence < MinConfidenceNew)
+            return;
+
+        records.emplace_back();
+        auto& rec = records.back();
+        rec.key   = key;
+        rec.entry = std::move(preview);
+        table.emplace(key, &rec.entry);
+        needPersisting = true;
+        return;
+    }
+
+    ExperienceEntry preview = preview_update(*existing, sample, timestamp);
+    if (!(sample.flags & ExperienceFlagMate))
+    {
+        if (preview.confidence < MinConfidenceExisting && preview.confidence < existing->confidence)
+            return;
+    }
+
+    *existing    = std::move(preview);
+    needPersisting = true;
 }
 
 void LearningData::init(Brainlearn::OptionsMap& o) {
     OptionsMap& options = o;
     clear();
+    needPersisting = false;
     learningMode =
       identify_learning_mode(static_cast<bool>(options["Self Q-learning"]) ? "Self" : "Standard");
 
@@ -229,13 +519,9 @@ void LearningData::init(Brainlearn::OptionsMap& o) {
 
     vector<string> slaveFiles;
 
-    //Just in case, check and load for "experience_new.exp" which will be present if
-    //previous saving operation failed (engine crashed or terminated)
     string slaveFile = Util::map_path("experience_new.exp");
-    if (load("experience_new.exp"))
+    if (load(slaveFile))
         slaveFiles.push_back(slaveFile);
-
-    //Load slave experience files (if any)
 
     int i = 0;
     while (true)
@@ -248,105 +534,23 @@ void LearningData::init(Brainlearn::OptionsMap& o) {
         ++i;
     }
 
-    //We need to write all consolidated experience to disk
     if (!slaveFiles.empty())
-    {
         persist(options);
-    }
 
-    //Remove slave files
     for (const string& fn : slaveFiles)
-    {
         remove(fn.c_str());
-    }
-
-    // Clear the 'needPersisting' flag
-    needPersisting = false;
 }
-
-void LearningData::quick_reset_exp() {
-    std::cout << "Loading experience file: experience.exp" << std::endl;
-
-    std::ifstream file("experience.exp", std::ifstream::binary | std::ifstream::ate);
-    if (!file)
-    {
-        std::cerr << "Failed to load experience file" << std::endl;
-        return;
-    }
-
-    const std::streamsize  file_size     = file.tellg();
-    constexpr unsigned int entry_size    = 24;
-    const unsigned int     total_entries = file_size / entry_size;
-
-    file.close();
-
-    std::cout << "Total entries in the file: " << total_entries << std::endl;
-
-    if (const auto check = load("experience.exp"); !check)
-    {
-        std::cerr << "Failed to load experience file" << std::endl;
-        return;
-    }
-
-    std::cout << "Successfully loaded experience file" << std::endl;
-
-    int entry_count = 0;
-    for (auto& [key, learning_move] : HT)
-    {
-        entry_count++;
-
-        const auto old_performance = learning_move->performance;
-        const auto new_performance =
-          WDLModel::get_win_probability(learning_move->score, learning_move->depth);
-
-        std::cout << "Updating entry " << entry_count << "/" << total_entries << " Key " << key
-                  << "Value " << learning_move->score << "Depth " << learning_move->depth
-                  << ": old performance=" << static_cast<int>(old_performance)
-                  << ", new performance=" << static_cast<int>(new_performance) << std::endl;
-
-        learning_move->performance = new_performance;
-    }
-
-    needPersisting = true;
-    std::cout << "Finished updating performances. Total processed entries: " << entry_count
-              << std::endl;
-}
-
-
-void LearningData::set_learning_mode(Brainlearn::OptionsMap& options, const string& lm) {
-    LearningMode newLearningMode = identify_learning_mode(lm);
-    if (newLearningMode == learningMode)
-        return;
-
-    init(options);
-}
-
-LearningMode LearningData::learning_mode() const { return learningMode; }
 
 void LearningData::persist(const Brainlearn::OptionsMap& o) {
     const OptionsMap& options = o;
-    //Quick exit if we have nothing to persist
-    if (HT.empty() || !needPersisting)
+    if (table.empty() || !needPersisting)
         return;
 
     if (isReadOnly)
     {
-        //We should not be here if we are running in ReadOnly mode
         assert(false);
         return;
     }
-
-    /*
-        To avoid any problems when saving to experience file, we will actually do the following:
-        1) Save new experience to "experience_new.exp"
-        2) Remove "experience.exp"
-        3) Rename "experience_new.exp" to "experience.exp"
-
-        This approach is fail proof so that the old file is only removed when the new file is successfully saved!
-        If, for whatever odd reason, the engine is able to execute step (1) and (2) and fails to execute step (3)
-        i.e., we end up with experience0.exp then it is not a problem since the file will be loaded anyway the next
-        time the engine starts!
-    */
 
     string experienceFilename;
     string tempExperienceFilename;
@@ -374,99 +578,128 @@ void LearningData::persist(const Brainlearn::OptionsMap& o) {
         tempExperienceFilename = Util::map_path("experience_new.exp");
     }
 
-    ofstream              outputFile(tempExperienceFilename, ofstream::trunc | ofstream::binary);
-    PersistedLearningMove persistedLearningMove;
-    for (auto& kvp : HT)
+    ofstream outputFile(tempExperienceFilename, ofstream::trunc | ofstream::binary);
+    if (!outputFile)
     {
-        persistedLearningMove.key          = kvp.first;
-        persistedLearningMove.learningMove = *kvp.second;
-        if (persistedLearningMove.learningMove.depth != 0)
-        {
-            outputFile.write(reinterpret_cast<char*>(&persistedLearningMove),
-                             sizeof(persistedLearningMove));
-        }
+        cerr << "info string Failed to open <" << tempExperienceFilename << "> for writing experience" << endl;
+        return;
+    }
+
+    std::uint32_t activeCount = 0;
+    for (const auto& record : records)
+        if (record.entry.move != Move::none())
+            ++activeCount;
+
+    const ExperienceFileHeader header{ExperienceMagic, ExperienceVersion,
+                                      static_cast<std::uint16_t>(sizeof(PersistedExperienceEntry)),
+                                      activeCount};
+    outputFile.write(reinterpret_cast<const char*>(&header), sizeof(header));
+
+    for (const auto& record : records)
+    {
+        if (record.entry.move == Move::none())
+            continue;
+        outputFile.write(reinterpret_cast<const char*>(&record), sizeof(record));
     }
     outputFile.close();
 
     remove(experienceFilename.c_str());
     rename(tempExperienceFilename.c_str(), experienceFilename.c_str());
 
-    //Prevent persisting again without modifications
     needPersisting = false;
 }
+
+void LearningData::quick_reset_exp() {
+    cout << "Recomputing win probabilities for experience entries" << endl;
+
+    const auto nowStamp = current_wallclock_seconds();
+
+    size_t idx = 0;
+    for (auto& record : records)
+    {
+        auto& entry = record.entry;
+        if (entry.move == Move::none())
+            continue;
+
+        ++idx;
+        const auto oldProb     = entry.winProbability;
+        const bool isMateScore = is_decisive(entry.score);
+        const auto rawProb     = isMateScore ? 100
+                                             : static_cast<std::uint16_t>(
+                                                 WDLModel::get_win_probability(entry.score, entry.depth));
+        entry.winProbability =
+          LearningData::normalize_probability(rawProb, entry.stability, entry.score, isMateScore);
+        if (!isMateScore && entry.sampleCount < SmallSampleSmoothingThreshold)
+        {
+            const double smoothingWeight =
+              static_cast<double>(entry.sampleCount) / SmallSampleSmoothingThreshold;
+            const double smoothed = 50.0
+                                   + (static_cast<double>(entry.winProbability) - 50.0) * smoothingWeight;
+            entry.winProbability =
+              static_cast<std::uint16_t>(std::lround(std::clamp(smoothed, 10.0, 90.0)));
+        }
+        entry.confidence = compute_confidence(entry);
+        entry.novelty    = compute_novelty(entry, nowStamp);
+
+        cout << "Entry " << idx << ": move=" << UCIEngine::move(entry.move, false) << " depth="
+             << entry.depth << " score=" << entry.score << " oldWinProb=" << oldProb
+             << " newWinProb=" << entry.winProbability << endl;
+    }
+
+    needPersisting = true;
+}
+
+void LearningData::set_learning_mode(Brainlearn::OptionsMap& options, const string& lm) {
+    LearningMode newLearningMode = identify_learning_mode(lm);
+    if (newLearningMode == learningMode)
+        return;
+
+    init(options);
+}
+
+LearningMode LearningData::learning_mode() const { return learningMode; }
 
 void LearningData::pause() { isPaused = true; }
 
 void LearningData::resume() { isPaused = false; }
 
-void LearningData::add_new_learning(Key key, const LearningMove& lm) {
-    //Allocate buffer to read the entire file
-    auto* newPlm = static_cast<PersistedLearningMove*>(malloc(sizeof(PersistedLearningMove)));
-    if (!newPlm)
-    {
-        cerr << "info string Failed to allocate <" << sizeof(PersistedLearningMove)
-             << "> bytes for new learning entry" << endl;
-        return;
-    }
-
-    //Save pointer to fileData to be freed later
-    newMovesDataBuffers.push_back(newPlm);
-
-    //Assign
-    newPlm->key          = key;
-    newPlm->learningMove = lm;
-
-    //Add to HT
-    insert_or_update(newPlm, learningMode == LearningMode::Self);
-}
-
-int LearningData::probeByMaxDepthAndScore(Key key, const LearningMove*& learningMove) {
-    const LearningMove* maxDepthMove = nullptr;
-    int                 maxDepth     = -1;
-    int                 maxScore     = -1;
-
-    // Iterate through the range of elements with the given key
-    auto range = HT.equal_range(key);
+int LearningData::probeByMaxDepthAndScore(Key key, const ExperienceEntry*& entry) {
+    auto range = table.equal_range(key);
     if (range.first == range.second)
     {
-        learningMove = nullptr;
+        entry = nullptr;
         return 0;
     }
-    const auto siblings = distance(range.first, range.second);
+
+    const ExperienceEntry* best = nullptr;
     for (auto it = range.first; it != range.second; ++it)
     {
-        LearningMove* move = it->second;
+        const auto* candidate = it->second;
+        if (candidate->move == Move::none())
+            continue;
 
-        // Check if the current move has a greater depth than the maximum depth found so far
-        if (move->depth > maxDepth)
+        if (!best || candidate->confidence > best->confidence
+            || (candidate->confidence == best->confidence && candidate->winProbability > best->winProbability)
+            || (candidate->confidence == best->confidence && candidate->winProbability == best->winProbability
+                && candidate->score > best->score))
         {
-            maxDepth     = move->depth;
-            maxScore     = move->score;
-            maxDepthMove = move;
-        }
-        // If the current move has the same depth as the maximum depth found so far,
-        // check if it has a greater score
-        else if (move->depth == maxDepth && move->score > maxScore)
-        {
-            maxScore     = move->score;
-            maxDepthMove = move;
+            best = candidate;
         }
     }
 
-    // Return the reference to the LearningMove with the maximum depth and score (or nullptr if not found)
-    learningMove = maxDepthMove;
-
-    return static_cast<int>(siblings);
+    entry = best;
+    return static_cast<int>(std::distance(range.first, range.second));
 }
 
-const LearningMove* LearningData::probe_move(Key key, Move move) {
-    auto range = HT.equal_range(key);
+const ExperienceEntry* LearningData::probe_move(Key key, Move move) {
+    auto range = table.equal_range(key);
 
     if (range.first == range.second)
         return nullptr;
 
-    auto itr =
-      find_if(range.first, range.second, [&move](const auto& p) { return p.second->move == move; });
+    const auto itr = std::find_if(range.first, range.second, [move](const auto& p) {
+        return p.second->move == move;
+    });
 
     if (itr == range.second)
         return nullptr;
@@ -474,53 +707,50 @@ const LearningMove* LearningData::probe_move(Key key, Move move) {
     return itr->second;
 }
 
-
-void LearningData::sortLearningMoves(std::vector<LearningMove*>& learningMoves) {
-    std::sort(learningMoves.begin(), learningMoves.end(),
-              [](const LearningMove* a, const LearningMove* b) {
-                  if (a->depth != b->depth)
-                  {
-                      return a->depth > b->depth;
-                  }
-                  const int winProbA = a->performance;
-                  const int winProbB = b->performance;
-
-                  if (winProbA != winProbB)
-                  {
-                      return winProbA > winProbB;
-                  }
-                  return a->score > b->score;
-              });
-}
-vector<LearningMove*> LearningData::probe(Brainlearn::Key key) {
-    vector<LearningMove*> result;
-    auto                  range = HT.equal_range(key);
+vector<ExperienceEntry*> LearningData::probe(Key key) {
+    vector<ExperienceEntry*> result;
+    auto                     range = table.equal_range(key);
     for (auto it = range.first; it != range.second; ++it)
     {
-        result.push_back(it->second);
+        if (it->second->move != Move::none())
+            result.push_back(it->second);
     }
 
     return result;
 }
+
+void LearningData::sortLearningMoves(vector<ExperienceEntry*>& entries) {
+    sort(entries.begin(), entries.end(), [](const ExperienceEntry* a, const ExperienceEntry* b) {
+        if (a->confidence != b->confidence)
+            return a->confidence > b->confidence;
+        if (a->winProbability != b->winProbability)
+            return a->winProbability > b->winProbability;
+        if (a->score != b->score)
+            return a->score > b->score;
+        return a->depth > b->depth;
+    });
+}
+
 void LearningData::show_exp(const Position& pos) {
     sync_cout << pos << endl;
     cout << "Experience: ";
-    vector<LearningMove*> learningMoves = LD.probe(pos.key());
-    if (learningMoves.empty())
+    vector<ExperienceEntry*> entries = LD.probe(pos.key());
+    if (entries.empty())
     {
         cout << "No experience data found for this position" << sync_endl;
         return;
     }
 
-    sortLearningMoves(learningMoves);
+    sortLearningMoves(entries);
 
     cout << endl;
-    for (const auto& move : learningMoves)
+    for (const auto& entry : entries)
     {
-        const int winProb = move->performance;
-        cout << "move: " << UCIEngine::move(move->move, pos.is_chess960())
-             << " depth: " << move->depth << " value: " << move->score
-             << " win probability: " << winProb << endl;
+        cout << "move: " << UCIEngine::move(entry->move, pos.is_chess960())
+             << " depth: " << entry->depth << " selDepth: " << entry->selDepth
+             << " eval: " << entry->score << " winProb: " << entry->winProbability
+             << "% confidence: " << entry->confidence << " stability: " << entry->stability
+             << " samples: " << entry->sampleCount << " novelty: " << entry->novelty << endl;
     }
     cout << sync_endl;
 }

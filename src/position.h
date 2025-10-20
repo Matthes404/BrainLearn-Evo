@@ -31,7 +31,7 @@
 
 namespace Brainlearn {
 //learning begin
-extern void setStartPoint();
+extern void setStartPoint(bool resumeLearning = true);
 //learning end
 class TranspositionTable;
 

@@ -21,11 +21,7 @@ set(SRCS
         learn/learn.cpp mcts/montecarlo.cpp
         book/file_mapping.cpp book/book.cpp book/book_manager.cpp book/polyglot/polyglot.cpp book/ctg/ctg.cpp
         nnue/nnue_misc.cpp nnue/features/half_ka_v2_hm.cpp nnue/network.cpp engine.cpp score.cpp memory.cpp
-        win_probability.cpp
-        livebook/BaseLivebook.cpp livebook/LichessOpening.cpp livebook/LichessEndgame.cpp livebook/ChessDb.cpp
-        livebook/analysis/Cp.cpp livebook/analysis/Analysis.cpp livebook/analysis/Wdl.cpp livebook/analysis/Mate.cpp
-        livebook/LichessLivebook.cpp livebook/LichessMaster.cpp livebook/LichessPlayer.cpp livebook/LichessUsers.cpp
-        livebook/LichessGames.cpp livebook/Proxy.cpp livebook/ChessDBContributor.cpp
+        wdl/win_probability.cpp
 )
 
 set(HEADERS
@@ -37,12 +33,7 @@ set(HEADERS
         search.h syzygy/tbprobe.h thread.h thread_win32_osx.h timeman.h
         tt.h tune.h types.h uci.h ucioption.h perft.h nnue/network.h engine.h score.h numa.h memory.h
         book/file_mapping.h book/book.h book/book_manager.h book/polyglot/polyglot.h book/ctg/ctg.h learn/learn.h mcts/montecarlo.h
-        win_probability.h
-        livebook/BaseLivebook.h livebook/LichessOpening.h livebook/LichessEndgame.h livebook/ChessDb.h
-        livebook/analysis/Cp.h livebook/analysis/Analysis.h livebook/analysis/Wdl.h livebook/analysis/Mate.h
-        livebook/LichessLivebook.h livebook/LichessMaster.h livebook/LichessPlayer.h livebook/LichessUsers.h livebook/Proxy.h
-        livebook/LichessGames.h  livebook/ChessDBContributor.h
-        livebook/json/json.hpp main.cpp
+        wdl/win_probability.h
 )
 
 # Set default values for options
@@ -153,8 +144,6 @@ add_executable(${EXE} ${SRCS})
 # Link libraries (if any)
 if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
     target_link_libraries(${EXE} bcrypt advapi32 crypt32 gdi32 ws2_32)
-else()
-    target_link_libraries(${EXE} curl)
 endif()
 
 # Installation
@@ -179,8 +168,6 @@ add_custom_target(net ALL
 add_custom_target(clean-net
         COMMAND ${CMAKE_COMMAND} -E remove ${NNUE_NET}
 )
-
-add_compile_definitions(USE_LIVEBOOK)
 
 # Clean target
 # add_custom_target(clean

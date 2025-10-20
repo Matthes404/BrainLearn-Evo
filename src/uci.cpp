@@ -181,7 +181,7 @@ void UCIEngine::loop() {
                     //Save to learning file
                     LD.persist(engine.get_options());
                 }
-                setStartPoint();
+                setStartPoint(!LD.is_paused());
             }
             engine.search_clear();
         }
@@ -294,6 +294,16 @@ void UCIEngine::bench(std::istream& args) {
     uint64_t    nodesSearched = 0;
     const auto& options       = engine.get_options();
 
+    const bool learningAvailable   = LD.is_enabled();
+    const bool wasLearningPaused   = learningAvailable && LD.is_paused();
+    const bool pauseForBenchmark   = learningAvailable && !wasLearningPaused;
+
+    if (pauseForBenchmark)
+    {
+        setStartPoint(false);
+        LD.pause();
+    }
+
     engine.set_on_update_full([&](const auto& i) {
         nodesSearched = i.nodes;
         on_update_full(i, options["UCI_ShowWDL"]);
@@ -346,7 +356,7 @@ void UCIEngine::bench(std::istream& args) {
                 {
                     putQLearningTrajectoryIntoLearningTable();
                 }
-                setStartPoint();
+                setStartPoint(!LD.is_paused());
             }
             //learning end
             engine.search_clear();  // search_clear may take a while
@@ -357,6 +367,9 @@ void UCIEngine::bench(std::istream& args) {
     elapsed = now() - elapsed + 1;  // Ensure positivity to avoid a 'divide by zero'
 
     dbg_print();
+
+    if (pauseForBenchmark)
+        setStartPoint(true);
 
     std::cerr << "\n==========================="    //
               << "\nTotal time (ms) : " << elapsed  //
@@ -374,6 +387,16 @@ void UCIEngine::benchmark(std::istream& args) {
     std::string token;
     uint64_t    nodes = 0, cnt = 1;
     uint64_t    nodesSearched = 0;
+
+    const bool learningAvailable = LD.is_enabled();
+    const bool wasPaused         = learningAvailable && LD.is_paused();
+    const bool pauseForBench     = learningAvailable && !wasPaused;
+
+    if (pauseForBench)
+    {
+        setStartPoint(false);
+        LD.pause();
+    }
 
     engine.set_on_update_full([&](const Engine::InfoFull& i) { nodesSearched = i.nodes; });
 
@@ -527,6 +550,9 @@ void UCIEngine::benchmark(std::istream& args) {
               << "\nNodes/second               : " << 1000 * nodes / totalTime << std::endl;
 
     // clang-format on
+
+    if (pauseForBench)
+        setStartPoint(true);
 
     init_search_update_listeners();
 }

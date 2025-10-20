@@ -59,10 +59,6 @@ SRCS = benchmark.cpp bitboard.cpp evaluate.cpp main.cpp \
 	book/file_mapping.cpp book/book.cpp book/book_manager.cpp book/polyglot/polyglot.cpp book/ctg/ctg.cpp \
 	nnue/nnue_accumulator.cpp nnue/nnue_misc.cpp nnue/features/half_ka_v2_hm.cpp nnue/network.cpp engine.cpp score.cpp memory.cpp \
 	wdl/win_probability.cpp \
-	livebook/BaseLivebook.cpp livebook/LichessOpening.cpp livebook/LichessEndgame.cpp livebook/ChessDb.cpp \
-	livebook/analysis/Cp.cpp livebook/analysis/Analysis.cpp livebook/analysis/Wdl.cpp livebook/analysis/Mate.cpp \
-	livebook/LichessLivebook.cpp livebook/LichessMaster.cpp livebook/LichessPlayer.cpp livebook/LichessUsers.cpp \
-	livebook/LichessGames.cpp livebook/Proxy.cpp livebook/ChessDBContributor.cpp
 
 HEADERS = benchmark.h bitboard.h evaluate.h misc.h movegen.h  movepick.h history.h \
 		nnue/nnue_misc.h nnue/features/half_ka_v2_hm.h nnue/layers/affine_transform.h \
@@ -73,15 +69,9 @@ HEADERS = benchmark.h bitboard.h evaluate.h misc.h movegen.h  movepick.h history
 		tt.h tune.h types.h uci.h ucioption.h perft.h nnue/network.h engine.h score.h numa.h memory.h \
 		book/file_mapping.h book/book.h book/book_manager.h book/polyglot/polyglot.h book/ctg/ctg.h learn/learn.h mcts/montecarlo.h \
 		wdl/win_probability.h \
-		livebook/BaseLivebook.h livebook/LichessOpening.h livebook/LichessEndgame.h livebook/ChessDb.h \
-		livebook/analysis/Cp.h livebook/analysis/Analysis.h livebook/analysis/Wdl.h livebook/analysis/Mate.h \
-		livebook/LichessLivebook.h livebook/LichessMaster.h livebook/LichessPlayer.h livebook/LichessUsers.h livebook/Proxy.h \
-		livebook/LichessGames.h  livebook/ChessDBContributor.h \
-		livebook/json/json.hpp
 
-OBJS = $(notdir $(SRCS:.cpp=.o))
+OBJS = $(SRCS:.cpp=.o)
 
-VPATH = mcts:syzygy:nnue:nnue/features:book:book/polyglot:book/ctg:learn:livebook:livebook/analysis:livebook/json:wdl
 
 ### ==========================================================================
 ### Section 2. High-level Configuration
@@ -453,15 +443,6 @@ endif
 CXXFLAGS = $(ENV_CXXFLAGS) -Wall -Wextra -Wpedantic -Wcast-qual -fexceptions -std=c++17 $(EXTRACXXFLAGS)
 DEPENDFLAGS = $(ENV_DEPENDFLAGS) -std=c++17
 LDFLAGS = $(ENV_LDFLAGS) $(EXTRALDFLAGS)
-
-ifneq ($(OS),Android)
-	CXXFLAGS += -DUSE_LIVEBOOK
-	ifeq ($(target_windows),yes)
-		LDFLAGS += -DUSE_LIVEBOOK --static $(shell pkg-config --static --libs libcurl)
-	else
-		LDFLAGS += -DUSE_LIVEBOOK -lcurl	
-	endif
-endif
 
 ifeq ($(KERNEL),Linux)
     # Soppressione warning ABI e impostazioni vettoriali per Linux
@@ -1040,12 +1021,10 @@ clean: objclean profileclean
 
 # clean binaries and objects
 objclean:
-	@rm -f brainlearn brainlearn.exe *.o ./syzygy/*.o ./nnue/*.o ./nnue/features/*.o ./book/*.o ./book/polyglot/*.o ./book/ctg/*.o ./learn/*.o livebook/*.o livebook/analysis/*.o livebook/json/*.o ./wdl/*.o
 
 # clean auxiliary profiling files
 profileclean:
 	@rm -rf profdir
-	@rm -f bench.txt *.gcda *.gcno ./syzygy/*.gcda ./nnue/*.gcda ./nnue/features/*.gcda ./book/*.gcda ./book/polyglot/*.gcda ./book/ctg/*.gcda ./learn/*.gcda ./livebook/*.gcda ./wdl/*.o *.s PGOBENCH.out
 	@rm -f brainlearn.profdata *.profraw
 	@rm -f brainlearn.*args*
 	@rm -f brainlearn.*lt*

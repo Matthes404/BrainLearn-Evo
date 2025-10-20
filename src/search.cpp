@@ -36,6 +36,7 @@
 #include <ratio>
 #include <string>
 #include <utility>
+#include <limits>
 
 #include "bitboard.h"
 #include "evaluate.h"
@@ -53,25 +54,15 @@
 #include "types.h"  //learning
 #include "uci.h"
 #include "ucioption.h"
-#include "wdl/win_probability.h"  //livebook +shashin theory
+#include "wdl/win_probability.h"  //shashin theory
 #include "learn/learn.h"          //learning
 #include "mcts/montecarlo.h"      //Montecarlo
-//Livebook begin
-#include "livebook/BaseLivebook.h"
-#include "livebook/LichessEndgame.h"
-#include "livebook/LichessMaster.h"
-#include "livebook/ChessDb.h"
-#include "livebook/LichessPlayer.h"
-#include "livebook/LichessGames.h"
-#include "livebook/Proxy.h"
-#include "livebook/ChessDBContributor.h"
-//Livebook end
 namespace Brainlearn {
 
 // learning begin
 bool                                    useLearning          = true;
 bool                                    enabledLearningProbe = false;
-thread_local std::vector<QLearningMove> qLearningTrajectory;
+thread_local std::vector<QLearningSample> qLearningTrajectory;
 // learning end
 
 namespace TB = Tablebases;
@@ -164,142 +155,6 @@ void update_all_stats(const Position& pos,
 }  // namespace
 
 
-// livebook begin
-#ifdef USE_LIVEBOOK
-//livebook depth begin
-int livebook_depth_count = 0;
-int max_book_depth       = 255;
-//livebook depth end
-
-std::vector<Livebook::BaseLivebook*> opening_livebooks, endgame_livebooks;
-
-std::string _proxy_url;
-bool        _use_lichess_games   = false;
-bool        _use_lichess_masters = false;
-std::string _lichess_player;
-std::string _lichess_player_color;
-bool        _use_chess_db = false;
-
-bool _use_chess_db_tablebase = false;
-bool _use_lichess_tablebase  = false;
-
-bool _chess_db_contribute = false;
-bool _proxy_diversity     = false;
-
-auto contributor = Livebook::ChessDBContributor();
-
-void Search::set_livebook_depth(const int book_depth) { max_book_depth = book_depth; }
-
-void Search::set_proxy_url(const std::string& proxy_url) {
-    _proxy_url = proxy_url;
-    update_livebooks();
-}
-
-void Search::set_use_lichess_games(const bool lichess_games) {
-    _use_lichess_games = lichess_games;
-    update_livebooks();
-}
-
-void Search::set_use_lichess_masters(const bool lichess_masters) {
-    _use_lichess_masters = lichess_masters;
-    update_livebooks();
-}
-
-void Search::set_lichess_player(const std::string& lichess_player) {
-    _lichess_player = lichess_player;
-    update_livebooks();
-}
-
-void Search::set_lichess_player_color(const std::string& lichess_player_color) {
-    _lichess_player_color = lichess_player_color;
-    update_livebooks();
-}
-
-void Search::set_use_chess_db(const bool chess_db) {
-    _use_chess_db = chess_db;
-    update_livebooks();
-}
-
-void Search::set_use_chess_db_tablebase(const bool chess_db) {
-    _use_chess_db_tablebase = chess_db;
-    update_online_tablebases();
-}
-
-void Search::set_use_lichess_tablebase(const bool lichess_tablebase) {
-    _use_lichess_tablebase = lichess_tablebase;
-    update_online_tablebases();
-}
-
-void Search::update_livebooks() {
-    // Clear the existing opening livebooks
-    opening_livebooks.clear();
-
-    if (!_proxy_url.empty())
-    {
-        Livebook::Proxy* proxy = new Livebook::Proxy(_proxy_url);
-        if (_proxy_diversity)
-        {
-            proxy->set_action(Livebook::Action::QUERY);
-        }
-        else
-        {
-            proxy->set_action(Livebook::Action::QUERY_BEST);
-        }
-        opening_livebooks.push_back(proxy);
-    }
-
-    if (!_lichess_player.empty())
-    {
-        if (_lichess_player_color.empty())
-        {
-            _lichess_player_color = "white";
-        }
-
-        opening_livebooks.push_back(
-          new Livebook::LichessPlayer(_lichess_player, _lichess_player_color));
-    }
-
-    if (_use_lichess_games)
-    {
-        opening_livebooks.push_back(new Livebook::LichessGames());
-    }
-
-    if (_use_lichess_masters)
-    {
-        opening_livebooks.push_back(new Livebook::LichessMaster());
-    }
-
-    if (_use_chess_db)
-    {
-        opening_livebooks.push_back(new Livebook::ChessDb());
-    }
-}
-
-void Search::update_online_tablebases() {
-    // Clear the existing endgame livebooks
-    endgame_livebooks.clear();
-
-    if (_use_chess_db_tablebase)  // ChessDb tablebase
-    {
-        endgame_livebooks.push_back(new Livebook::ChessDb());
-    }
-
-    if (_use_lichess_tablebase)  // Lichess tablebase
-    {
-        endgame_livebooks.push_back(new Livebook::LichessEndgame());
-    }
-}
-
-void Search::set_chess_db_contribute(const bool chess_db_contribute) {
-    _chess_db_contribute = chess_db_contribute;
-}
-
-void Search::set_proxy_diversity(const bool proxy_diversity) {
-    _proxy_diversity = proxy_diversity;
-    update_livebooks();
-}
-#endif
-// livebook end
 
 
 //variety begin
@@ -445,37 +300,53 @@ void Search::Worker::start_searching() {
                 && rootPos.game_ply() / 2 < (int) options["Experience Book Max Moves"])
             {
                 Depth expBookMinDepth = (Depth) options["Experience Book Min Depth"];
-                std::vector<LearningMove*> learningMoves = LD.probe(rootPos.key());
+                std::vector<ExperienceEntry*> learningMoves = LD.probe(rootPos.key());
                 if (!learningMoves.empty())
                 {
                     LD.sortLearningMoves(learningMoves);
-                    std::vector<LearningMove*> bestMoves;
-                    Depth                      bestDepth = learningMoves[0]->depth;
-                    if (bestDepth >= expBookMinDepth)
+
+                    const Depth bestDepth = learningMoves[0]->depth;
+                    if (bestDepth >= expBookMinDepth && learningMoves[0]->winProbability >= 50)
                     {
-                        int   bestPerformance = learningMoves[0]->performance;
-                        Value bestScore       = learningMoves[0]->score;
-                        if (bestPerformance >= 50)
+                        const double bestConfidence = learningMoves[0]->confidence / 65535.0;
+                        const double explorationRatio = std::clamp(
+                          static_cast<double>(int(options["Experience Exploration"])) / 100.0, 0.0, 1.0);
+                        const double confidenceCut = std::max(0.1,
+                                                              bestConfidence
+                                                                - (0.1 + 0.3 * explorationRatio));
+                        const double noveltyFloor = 0.1 + 0.4 * explorationRatio;
+                        const double noveltyWeight = 0.5 + 0.5 * explorationRatio;
+                        const double confidencePower = 1.5 - explorationRatio;
+
+                        std::vector<const ExperienceEntry*> candidates;
+                        std::vector<double>                weights;
+
+                        for (const auto* move : learningMoves)
                         {
-                            for (const auto& move : learningMoves)
-                            {
-                                if (move->depth == bestDepth && move->performance == bestPerformance
-                                    && move->score == bestScore)
-                                {
-                                    bestMoves.push_back(move);
-                                }
-                                else
-                                {
-                                    break;
-                                }
-                            }
-                            if (!bestMoves.empty())
-                            {
-                                std::random_device              rd;
-                                std::mt19937                    gen(rd());
-                                std::uniform_int_distribution<> distr(0, bestMoves.size() - 1);
-                                bookMove = bestMoves[distr(gen)]->move;
-                            }
+                            if (move->depth < expBookMinDepth)
+                                break;
+                            if (move->winProbability < 40)
+                                continue;
+
+                            const double confidence = move->confidence / 65535.0;
+                            const double novelty    = move->novelty / 65535.0;
+
+                            if (confidence < confidenceCut && novelty < noveltyFloor)
+                                continue;
+
+                            const double weight =
+                              std::pow(std::max(confidence, 0.05), confidencePower)
+                              * (0.6 + noveltyWeight * novelty);
+                            candidates.push_back(move);
+                            weights.push_back(std::max(weight, 1e-6));
+                        }
+
+                        if (!candidates.empty())
+                        {
+                            std::random_device rd;
+                            std::mt19937       gen(rd());
+                            std::discrete_distribution<> dist(weights.begin(), weights.end());
+                            bookMove = candidates[dist(gen)]->move;
                         }
                     }
                 }
@@ -493,92 +364,6 @@ void Search::Worker::start_searching() {
             }
         }
 // Live Book begin
-#ifdef USE_LIVEBOOK
-        if (think && !bookMove)
-        {
-            if (!limits.infinite && !limits.mate)
-            {
-                livebook_depth_count = rootPos.game_ply();
-
-                std::vector<Livebook::BaseLivebook*> livebooks;
-
-                // If there are no more than 7 units on the board and there aren't the Syzygy Tbs, use the endgame livebooks
-                const std::string& syzygyPath = static_cast<std::string>(options["SyzygyPath"]);
-
-                int totalUnits = rootPos.count<ALL_PIECES>();
-
-                if ((totalUnits <= 7)
-                    && (syzygyPath.empty()
-                        || ((!syzygyPath.empty())
-                            && ((int(options["SyzygyProbeLimit"]) < totalUnits)))))
-                {
-                    livebooks = endgame_livebooks;
-                }
-                // If we are in the first max_book_depth plies, use the opening livebooks
-                else if (livebook_depth_count < max_book_depth)
-                {
-                    livebooks = opening_livebooks;
-                }
-
-                for (const auto livebook : livebooks)
-                {
-                    if (std::vector<std::pair<std::string, Analysis>> output =
-                          livebook->lookup(rootPos);
-                        !output.empty())
-                    {
-                        std::string     uci;
-                        const Analysis* best = nullptr;
-
-                        // Iterate through the vector of moves and their corresponding analysis
-                        for (auto& [move, analysis] : output)
-                        {
-                            if (best == nullptr || analysis > *best)
-                            {
-                                best = &analysis;
-                                uci  = move;
-                            }
-                        }
-
-                        if (best != nullptr)
-                        {
-                            bookMove = UCIEngine::to_move(rootPos, uci);
-
-                            if (bookMove)
-                            {
-                                livebook_depth_count++;
-                            }
-                        }
-
-                        break;
-                    }
-                }
-            }
-
-
-            if (bookMove && std::count(rootMoves.begin(), rootMoves.end(), bookMove))
-            {
-                think = false;
-
-                auto best_thread = threads.get_best_thread()->worker.get();
-                std::swap(best_thread->rootMoves[0],
-                          *std::find(best_thread->rootMoves.begin(), best_thread->rootMoves.end(),
-                                     bookMove));
-
-                /*
-                for (auto th : threads)
-                {
-                    std::swap(th->worker->rootMoves[0],
-                              *std::find(th->worker->rootMoves.begin(), th->worker->rootMoves.end(),
-                                         bookMove));
-                }
-                */
-            }
-            else
-            {
-                bookMove = Move::none();
-            }
-        }
-#endif
         // Live Book end
 
         //from Book and live book management begin
@@ -634,31 +419,58 @@ void Search::Worker::start_searching() {
     {
         if (bestThread->completedDepth > 4 && LD.is_enabled() && !LD.is_paused())  // from learning
         {
-            PersistedLearningMove plm;
-            plm.key                = rootPos.key();
-            plm.learningMove.depth = bestThread->completedDepth;
-            plm.learningMove.move  = bestThread->rootMoves[0].pv[0];
-            plm.learningMove.score = bestThread->rootMoves[0].score;
-            plm.learningMove.performance =
-              WDLModel::get_win_probability(bestThread->rootMoves[0].score, rootPos);
+            ExperienceSample sample{};
+            sample.move          = bestThread->rootMoves[0].pv[0];
+            sample.score         = bestThread->rootMoves[0].score;
+            sample.previousScore = bestThread->rootMoves[0].previousScore;
+            if (sample.previousScore <= -VALUE_INFINITE)
+                sample.previousScore = sample.score;
+            sample.depth    = bestThread->completedDepth;
+            sample.selDepth = bestThread->rootMoves[0].selDepth;
+            const bool     isMateScore   = is_decisive(sample.score);
+            const uint16_t rawWinProb    =
+              isMateScore ? 100 : WDLModel::get_win_probability(sample.score, rootPos);
+
+            const int scoreDelta = std::abs(sample.score - sample.previousScore);
+            sample.stability = static_cast<std::uint16_t>(
+              std::clamp(100 - scoreDelta / 4, 0, 100));
+
+            sample.winProbability = LearningData::normalize_probability(
+              rawWinProb, sample.stability, sample.score, isMateScore);
+
+            sample.flags = ExperienceFlagNone;
+            if (isMateScore)
+                sample.flags |= ExperienceFlagMate;
+            if (sample.winProbability >= 75)
+                sample.flags |= ExperienceFlagWinningTier;
+            else if (sample.winProbability <= 25)
+                sample.flags |= ExperienceFlagLosingTier;
+
+            const auto effort = bestThread->rootMoves[0].effort;
+            sample.nodes = static_cast<std::uint32_t>(
+              std::min<std::uint64_t>(effort, std::numeric_limits<std::uint32_t>::max()));
+
+            const Key key = rootPos.key();
 
             if (LD.learning_mode() == LearningMode::Self)
             {
-                const LearningMove* existingMove = LD.probe_move(plm.key, plm.learningMove.move);
-                if (existingMove)
-                    plm.learningMove.score = existingMove->score;
-                QLearningMove qLearningMove;
-                qLearningMove.persistedLearningMove = plm;
+                QLearningSample qLearningSample;
+                qLearningSample.key    = key;
+                qLearningSample.sample = sample;
+
+                if (const ExperienceEntry* existingMove = LD.probe_move(key, sample.move))
+                    qLearningSample.sample.score = existingMove->score;
+
                 const int qLearningMoveMaterial =
                   rootPos.count<PAWN>() + 3 * rootPos.count<KNIGHT>() + 3 * rootPos.count<BISHOP>()
                   + 5 * rootPos.count<ROOK>() + 9 * rootPos.count<QUEEN>();
                 const int qLearningMoveMaterialClamp = std::clamp(qLearningMoveMaterial, 17, 78);
-                qLearningMove.materialClamp          = qLearningMoveMaterialClamp;
-                qLearningTrajectory.push_back(qLearningMove);
+                qLearningSample.materialClamp        = qLearningMoveMaterialClamp;
+                qLearningTrajectory.push_back(std::move(qLearningSample));
             }
             else
             {
-                LD.add_new_learning(plm.key, plm.learningMove);
+                LD.add_new_learning(key, sample);
             }
         }
         if (!enabledLearningProbe)
@@ -706,14 +518,6 @@ void Search::Worker::start_searching() {
 
     // from learning end
 
-    // livebook begin
-#ifdef USE_LIVEBOOK
-    if (_chess_db_contribute)
-    {
-        contributor.contribute(rootPos, bestThread->rootMoves[0].pv[0]);
-    }
-#endif
-    // livebook end
 }
 
 // Main iterative deepening loop. It calls search()
@@ -1265,7 +1069,7 @@ Value Search::Worker::search(
 
     if (!excludedMove && LD.is_enabled() && useLearning)
     {
-        const LearningMove* learningMove = nullptr;
+        const ExperienceEntry* learningMove = nullptr;
         sibs                             = LD.probeByMaxDepthAndScore(posKey, learningMove);
         if (learningMove)
         {
@@ -2192,7 +1996,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     // Step 3 bis. Global Learning Table lookup
     if (useLearning && LD.is_enabled())
     {
-        const LearningMove* learningMove = nullptr;
+        const ExperienceEntry* learningMove = nullptr;
         int                 siblings     = LD.probeByMaxDepthAndScore(posKey, learningMove);
         (void) siblings;  // Sopprime l'avviso di variabile inutilizzata
         if (learningMove && learningMove->depth >= DEPTH_QS)
@@ -2995,26 +2799,46 @@ void putQLearningTrajectoryIntoLearningTable() {
 
     for (size_t index = qLearningTrajectory.size() - 1; index > 0; --index)
     {
-        LearningMove prevLearningMove =
-          qLearningTrajectory[index - 1].persistedLearningMove.learningMove;
-        const LearningMove currentLearningMove =
-          qLearningTrajectory[index].persistedLearningMove.learningMove;
+        ExperienceSample updatedSample = qLearningTrajectory[index - 1].sample;
+        const ExperienceSample& successorSample = qLearningTrajectory[index].sample;
 
-        prevLearningMove.score = prevLearningMove.score * (1 - learning_rate)
-                               + learning_rate * (gamma * currentLearningMove.score);
-        prevLearningMove.performance = WDLModel::get_win_probability_by_material(
-          prevLearningMove.score, qLearningTrajectory[index - 1].materialClamp);
+        const double blendedScore = static_cast<double>(updatedSample.score) * (1.0 - learning_rate)
+                                   + learning_rate * (gamma * successorSample.score);
+        const auto clampedScore = static_cast<Value>(std::clamp<std::int64_t>(
+          static_cast<std::int64_t>(std::llround(blendedScore)), -VALUE_INFINITE, VALUE_INFINITE));
+        updatedSample.previousScore = updatedSample.score;
+        updatedSample.score         = clampedScore;
 
-        LD.add_new_learning(qLearningTrajectory[index - 1].persistedLearningMove.key,
-                            prevLearningMove);
+        const auto rawQProbability = WDLModel::get_win_probability_by_material(
+          updatedSample.score, qLearningTrajectory[index - 1].materialClamp);
+        updatedSample.winProbability = LearningData::normalize_probability(
+          rawQProbability, updatedSample.stability, updatedSample.score,
+          is_decisive(updatedSample.score));
+
+        const auto combinedStability =
+          static_cast<std::uint16_t>(std::clamp<int>(
+            (static_cast<int>(updatedSample.stability) * 7 + static_cast<int>(successorSample.stability) * 3) / 10,
+            0, 100));
+        updatedSample.stability = combinedStability;
+
+        updatedSample.flags &= ~(ExperienceFlagWinningTier | ExperienceFlagLosingTier | ExperienceFlagMate);
+        if (is_decisive(updatedSample.score))
+            updatedSample.flags |= ExperienceFlagMate;
+        if (updatedSample.winProbability >= 75)
+            updatedSample.flags |= ExperienceFlagWinningTier;
+        else if (updatedSample.winProbability <= 25)
+            updatedSample.flags |= ExperienceFlagLosingTier;
+
+        LD.add_new_learning(qLearningTrajectory[index - 1].key, updatedSample);
     }
 
     qLearningTrajectory.clear();
 }
 
-void setStartPoint() {
-    useLearning = true;
-    LD.resume();
+void setStartPoint(bool resumeLearning) {
+    useLearning = resumeLearning;
+    if (resumeLearning)
+        LD.resume();
     qLearningTrajectory.clear();
 }
 // learning end
